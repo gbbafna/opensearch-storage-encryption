@@ -155,29 +155,9 @@ public class BlockSlotTinyCache {
         final long blockIdx = blockOff >>> CACHE_BLOCK_SIZE_POWER;
         final int slotIdx = (int) ((blockIdx ^ (blockIdx >>> 17)) & SLOT_MASK);
 
-        // Acquire-load stamp FIRST (publication gate)
-        final long stamp = (long) STAMP_ARR.getAcquire(slotStamp, slotIdx);
-        if (stamp != 0L) {
-            final int wantHash = hashBlockIdx(blockIdx);
-            final int gotHash = (int) stamp;
-            if (gotHash == wantHash) {
-                // Safe to read published fields after matching stamp
-                if (slotBlockIdx[slotIdx] == blockIdx) {
-                    final BlockCacheValue<RefCountedMemorySegment> v = slotVal[slotIdx];
-                    if (v != null) {
-                        final int expectedGen = (int) (stamp >>> 32);
-                        if (v.tryPin()) {
-                            if (v.value().getGeneration() == expectedGen) {
-                                if (hitHolder != null)
-                                    hitHolder.setWasCacheHit(true);
-                                return v;
-                            }
-                            v.unpin();
-                        }
-                    }
-                }
-            }
-        }
+        // L1 disabled: the slot-based L1 cache has a staleness bug where evicted-and-recycled
+        // segments with coincidentally matching generation pass the validation check, serving
+        // wrong block data. Skip directly to L2 (Caffeine) which is authoritative.
 
         final int maxAttempts = 10;
 
@@ -188,28 +168,24 @@ public class BlockSlotTinyCache {
         }
 
         for (int attempts = 0; attempts < maxAttempts; attempts++) {
-            // 1) Prefer hit
             BlockCacheValue<RefCountedMemorySegment> v = cache.get(key);
             if (v != null) {
                 final int expectedGen = v.value().getGeneration();
                 if (v.tryPin()) {
                     if (v.value().getGeneration() == expectedGen) {
-                        publishToL1(slotIdx, blockIdx, v, expectedGen);
                         if (hitHolder != null)
                             hitHolder.setWasCacheHit(true);
                         return v;
                     }
-                    v.unpin(); // pinned recycled object; treat as miss
+                    v.unpin();
                 }
             }
 
-            // 2) Load path (deduped by caffeine get())
             BlockCacheValue<RefCountedMemorySegment> loaded = cache.getOrLoad(key);
             if (loaded != null) {
                 final int expectedGen = loaded.value().getGeneration();
                 if (loaded.tryPin()) {
                     if (loaded.value().getGeneration() == expectedGen) {
-                        publishToL1(slotIdx, blockIdx, loaded, expectedGen);
                         if (hitHolder != null)
                             hitHolder.setWasCacheHit(false);
                         return loaded;
